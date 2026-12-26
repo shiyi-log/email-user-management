@@ -1,0 +1,90 @@
+name: Project PR CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-pr-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Project PR CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出待合并的提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 校验提交与项目内容
+        env:
+          QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
+            test "$GITHUB_SHA" = "$QUEUE_SHA"
+          fi
+          set -eo pipefail
+          # 检查服务入口和测试导入之间的契约，禁止导入业务模块和启动 SMTP 服务。
+          node --check web/app.js
+          python3 -I -B - <<'PY'
+          import ast
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import re
+
+          def parse(path):
+              source = path.read_bytes()
+              compile(source, str(path), "exec")
+              return ast.parse(source)
+
+          module = parse(Path("user_management.py"))
+          symbols = {n.name for n in module.body
+                     if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))}
+          for name in ("tests/test_auth.py", "tests/test_mailer.py"):
+              tree = parse(Path(name))
+              imported = {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+                          and n.module == "user_management" for a in n.names}
+              if not imported or imported - symbols:
+                  raise SystemExit(f"{name} 与应用导出的类或函数不匹配")
+
+          class Page(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.ids = set()
+                  self.scripts = set()
+                  self.styles = set()
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if "id" in attrs:
+                      if attrs["id"] in self.ids:
+                          raise SystemExit("页面存在重复的元素 ID")
+                      self.ids.add(attrs["id"])
+                  # 脚本和样式各自核对标签与属性，rel 可由多个不区分大小写的词组成。
+                  if tag == "script":
+                      self.scripts.add(attrs.get("src"))
+                  if tag == "link" and "stylesheet" in (attrs.get("rel") or "").lower().split():
+                      self.styles.add(attrs.get("href"))
+
+          page = Page()
+          page.feed(Path("web/index.html").read_text(encoding="utf-8"))
+          page.close()
+          js = Path("web/app.js").read_text(encoding="utf-8")
+          selectors = set(re.findall(r"""querySelector\(\s*['"]#([\w-]+)['"]\s*\)""", js))
+          if not selectors or selectors - page.ids:
+              raise SystemExit("页面缺少脚本中使用的元素 ID")
+          if "/app.js" not in page.scripts or "/style.css" not in page.styles or not Path("web/style.css").stat().st_size:
+              raise SystemExit("页面资源引用不完整")
+          print(f"已检查 {len(selectors)} 个静态选择器")
+          PY
